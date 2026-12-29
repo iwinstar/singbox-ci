@@ -1,0 +1,209 @@
+name: Build
+
+on:
+  schedule:
+    - cron: "17 18 * * *"   # UTC 18:17
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "sing-box tag"
+        required: false
+        type: string
+      tags:
+        description: "build tags"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  DEFAULT_TAGS: "with_gvisor,with_quic,with_utls,with_clash_api,with_naive_outbound"
+  OPENWRT_ARCH: aarch64_cortex-a53
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Resolve version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_VERSION"
+          if [[ -z "$TAG" ]]; then
+            # releases/latest not prerelease or draft
+            TAG=$(gh api repos/SagerNet/sing-box/releases/latest --jq .tag_name)
+          fi
+          BUILD=true
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            FOUND=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq ".[] | select(.draft == false and .tag_name == \"$TAG\") | .tag_name")
+            [[ -z "$FOUND" ]] || BUILD=false
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "$TAG build=$BUILD" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set version
+        env:
+          TAG_IN: ${{ needs.check.outputs.tag }}
+        run: |
+          echo "TAG=$TAG_IN" >> "$GITHUB_ENV"
+          echo "VERSION=${TAG_IN#v}" >> "$GITHUB_ENV"
+
+      - name: Checkout sing-box
+        uses: actions/checkout@v7
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Set build tags
+        env:
+          INPUT_TAGS: ${{ inputs.tags || env.DEFAULT_TAGS }}
+        run: |
+          set -euo pipefail
+          TAGS=$(echo "$INPUT_TAGS" | tr -d '[:space:]')
+          KNOWN=$( (cat release/DEFAULT_BUILD_TAGS | tr ',' '\n'
+                    grep -rh '^//go:build' --include='*.go' . | grep -oE 'with_[a-z0-9_]+') | sort -u)
+          for t in ${TAGS//,/ }; do
+            grep -qxF "$t" <<< "$KNOWN" || { echo "::error::UnknowTags: $t"; exit 1; }
+          done
+          NAIVE=false
+          if [[ ",$TAGS," == *",with_naive_outbound,"* ]]; then
+            NAIVE=true
+            TAGS="$TAGS,with_musl"
+          fi
+          # remain none with_ tags (http2legacy, badlinkname ...)
+          TAGS="$TAGS,$(tr ',' '\n' < release/DEFAULT_BUILD_TAGS | grep -v '^with_' | paste -sd,)"
+          {
+            echo "NAIVE=$NAIVE"
+            echo "BUILD_TAGS=$TAGS"
+            echo "LDFLAGS_SHARED=$(cat release/LDFLAGS)"
+            echo "GO_VERSION=$(grep -m1 -oP 'go-version:\s*\K[0-9.]+' .github/workflows/build.yml)"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Clone cronet-go
+        if: env.NAIVE == 'true'
+        run: |
+          set -xeuo pipefail
+          CRONET_GO_VERSION=$(cat .github/CRONET_GO_VERSION)
+          git init ~/cronet-go
+          git -C ~/cronet-go remote add origin https://github.com/sagernet/cronet-go.git
+          git -C ~/cronet-go sparse-checkout set --no-cone '/*' '!/lib'
+          git -C ~/cronet-go fetch --depth=1 --filter=blob:none origin "$CRONET_GO_VERSION"
+          git -C ~/cronet-go checkout FETCH_HEAD
+          git -C ~/cronet-go submodule update --init --recursive --depth=1
+
+      - name: Prepare Chromium toolchain
+        if: env.NAIVE == 'true'
+        run: |
+          set -xeuo pipefail
+          rm -f ~/cronet-go/naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
+          (cd ~/cronet-go && GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh)
+          git -C ~/cronet-go/naiveproxy apply < .github/cronet_get_openwrt.patch
+          cd ~/cronet-go
+          go run ./cmd/build-naive --target=linux/arm64 --libc=musl download-toolchain
+          go run ./cmd/build-naive --target=linux/arm64 --libc=musl env >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          set -xeuo pipefail
+          export CGO_ENABLED=0
+          if [[ "$NAIVE" == "true" ]]; then export CGO_ENABLED=1; fi
+          mkdir -p dist
+          GOOS=linux GOARCH=arm64 go build -v -trimpath -o dist/sing-box \
+            -tags "$BUILD_TAGS" \
+            -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$VERSION' $LDFLAGS_SHARED -s -w -buildid=" \
+            ./cmd/sing-box
+
+      - name: Verify
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          file dist/sing-box
+          file dist/sing-box | grep -q 'statically linked'
+          qemu-aarch64 dist/sing-box version
+
+      - name: Package
+        run: |
+          set -xeuo pipefail
+          DIR="sing-box-$VERSION-linux-arm64"
+          mkdir -p "out/$DIR"
+          cp dist/sing-box LICENSE "out/$DIR/"
+          tar -C out -czf "out/$DIR.tar.gz" "$DIR"
+          rm -r "out/$DIR"
+
+          docker run --rm -v /usr/local/bin:/mnt alpine:edge sh -c \
+            "apk add --no-cache apk-tools-static && cp /sbin/apk.static /mnt/apk && chmod +x /mnt/apk"
+          .github/build_openwrt_apk.sh "$OPENWRT_ARCH" "$VERSION" dist/sing-box \
+            "out/sing-box_${VERSION}_openwrt_${OPENWRT_ARCH}.apk"
+          (cd out && sha256sum * > SHA256SUMS)
+          printf 'Upstream: SagerNet/sing-box %s\n\nBuild tags: `%s`\n' "$TAG" "$BUILD_TAGS" > notes.md
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: sing-box-${{ env.VERSION }}
+          path: out/
+          if-no-files-found: error
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: notes.md
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sing-box-*
+          path: out
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+            gh release edit "$TAG" --notes-file notes.md --draft=false
+          else
+            gh release create "$TAG" out/* --target "$GITHUB_SHA" \
+              --title "sing-box $TAG" --notes-file notes.md
+          fi
+
