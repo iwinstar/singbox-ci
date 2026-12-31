@@ -18,7 +18,7 @@ The build steps follow the official [`build.yml`](https://github.com/SagerNet/si
 
 ## Scheduled builds and releases
 
-The workflow runs daily at 18:17 UTC. GitHub may delay scheduled runs.
+The workflow runs daily at 18:17 UTC (02:17 UTC+8). GitHub may delay scheduled runs.
 
 It reads the latest stable release of sing-box (pre-releases are excluded). If this repository has no published release with that tag, it builds and publishes one, using the same tag name.
 
@@ -31,7 +31,7 @@ In public repositories, GitHub disables scheduled workflows after 60 days withou
 Default, set by `DEFAULT_TAGS` in the workflow and used for scheduled builds:
 
 ```
-with_gvisor,with_quic,with_utls,with_clash_api,with_naive_outbound
+with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api,with_naive_outbound
 ```
 
 The workflow also appends:
@@ -39,9 +39,9 @@ The workflow also appends:
 - `with_musl`, when `with_naive_outbound` is selected.
 - Every tag without the `with_` prefix in the upstream `release/DEFAULT_BUILD_TAGS` file (for v1.14.12: `http2legacy`, `badlinkname`, `tfogo_checklinkname0`).
 
-Unknown tags fail the run, which catches typos that Go would otherwise silently ignore.
+Unknown tags fail the run, which catches typos that Go would otherwise silently ignore. A tag is known if the sing-box source or its `release/DEFAULT_BUILD_TAGS` file references it. `with_gvisor` is removed automatically when building sing-box 1.15 or later. It is kept for 1.14.x, where the default userspace WireGuard stack needs it.
 
-Some optional tags left out of the default: `with_dhcp`, `with_wireguard`, `with_acme`, `with_tailscale`, `with_cloudflared`, `with_usbip`, `with_openvpn`, `with_openconnect`. Add them to the `tags` input if your configuration needs them. See the [build documentation](https://sing-box.sagernet.org/installation/build-from-source/) for what each one does.
+Some optional tags left out of the default: `with_dhcp`, `with_acme`, `with_tailscale`, `with_cloudflared`, `with_usbip`, `with_openvpn`, `with_openconnect`. Add them to the `tags` input if your configuration needs them. See the [build documentation](https://sing-box.sagernet.org/installation/build-from-source/) for what each one does.
 
 ## Build modes
 
@@ -58,11 +58,31 @@ The Go version and linker flags are read from the selected sing-box tag.
 
 - `sing-box-<version>-linux-arm64.tar.gz`: binary and license
 - `sing-box_<version>_openwrt_aarch64_cortex-a53.apk`: package for apk-based OpenWrt (25.12)
+- `sing-box-apk.pem`: public signing key (only when signing is enabled)
 - `SHA256SUMS`: checksums
+
+## Signing the APK
+
+Generate a key pair once, on your own machine:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out apk-private.pem
+openssl ec -in apk-private.pem -pubout -out sing-box-apk.pem
+```
+
+Add the full contents of `apk-private.pem` as a repository secret named `APK_SIGN_KEY` (**Settings** > **Secrets and variables** > **Actions**). Keep the private key out of the repository. Without the secret, the APK is built unsigned.
 
 ## Installation
 
-Install the package:
+For signed builds, trust the public key on the router once:
+
+```sh
+cp sing-box-apk.pem /etc/apk/keys/
+echo /etc/apk/keys/sing-box-apk.pem >> /etc/sysupgrade.conf
+apk add ./sing-box_<version>_openwrt_aarch64_cortex-a53.apk
+```
+
+For unsigned builds:
 
 ```sh
 apk add --allow-untrusted ./sing-box_<version>_openwrt_aarch64_cortex-a53.apk
@@ -85,4 +105,3 @@ sing-box version
 ## License
 
 sing-box is developed by SagerNet. See the upstream [LICENSE](https://github.com/SagerNet/sing-box/blob/v1.14.12/LICENSE) for its terms.
-

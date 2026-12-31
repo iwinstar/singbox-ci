@@ -2,15 +2,15 @@ name: Build
 
 on:
   schedule:
-    - cron: "17 18 * * *"   # UTC 18:17
+    - cron: "17 18 * * *"   # 18:17 UTC (02:17 UTC+8 the next day)
   workflow_dispatch:
     inputs:
       version:
-        description: "sing-box tag"
+        description: "sing-box tag (e.g. v1.14.12); empty = latest stable release"
         required: false
         type: string
       tags:
-        description: "build tags"
+        description: "Comma-separated with_* tags; empty = DEFAULT_TAGS"
         required: false
         type: string
 
@@ -22,7 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DEFAULT_TAGS: "with_gvisor,with_quic,with_utls,with_clash_api,with_naive_outbound"
+  # Used by scheduled builds (with_musl and linkname tags are appended automatically)
+  DEFAULT_TAGS: "with_quic,with_utls"
   OPENWRT_ARCH: aarch64_cortex-a53
 
 jobs:
@@ -41,11 +42,12 @@ jobs:
           set -euo pipefail
           TAG="$INPUT_VERSION"
           if [[ -z "$TAG" ]]; then
-            # releases/latest not prerelease or draft
+            # releases/latest excludes pre-releases and drafts
             TAG=$(gh api repos/SagerNet/sing-box/releases/latest --jq .tag_name)
           fi
           BUILD=true
           if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            # Skip if this repo already has a published release for the tag; fail on query errors
             FOUND=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
               --jq ".[] | select(.draft == false and .tag_name == \"$TAG\") | .tag_name")
             [[ -z "$FOUND" ]] || BUILD=false
@@ -79,17 +81,22 @@ jobs:
         run: |
           set -euo pipefail
           TAGS=$(echo "$INPUT_TAGS" | tr -d '[:space:]')
+          # sing-box 1.15+ no longer needs with_gvisor; 1.14.x still does (e.g. WireGuard system:false)
+          if [[ "$(printf '%s\n' 1.15 "$VERSION" | sort -V | head -n1)" == "1.15" ]]; then
+            TAGS=$(tr ',' '\n' <<< "$TAGS" | grep -vx with_gvisor | paste -sd,)
+          fi
+          # Go silently ignores misspelled tags, so reject unknown ones here
           KNOWN=$( (cat release/DEFAULT_BUILD_TAGS | tr ',' '\n'
                     grep -rh '^//go:build' --include='*.go' . | grep -oE 'with_[a-z0-9_]+') | sort -u)
           for t in ${TAGS//,/ }; do
-            grep -qxF "$t" <<< "$KNOWN" || { echo "::error::UnknowTags: $t"; exit 1; }
+            grep -qxF "$t" <<< "$KNOWN" || { echo "::error::Unknown build tag: $t"; exit 1; }
           done
           NAIVE=false
           if [[ ",$TAGS," == *",with_naive_outbound,"* ]]; then
             NAIVE=true
             TAGS="$TAGS,with_musl"
           fi
-          # remain none with_ tags (http2legacy, badlinkname ...)
+          # Keep the upstream non-with_ tags (http2legacy, badlinkname, etc.)
           TAGS="$TAGS,$(tr ',' '\n' < release/DEFAULT_BUILD_TAGS | grep -v '^with_' | paste -sd,)"
           {
             echo "NAIVE=$NAIVE"
@@ -104,6 +111,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
+      # cronet-go steps mirror the musl variant in upstream build.yml; only needed for NaiveProxy
       - name: Clone cronet-go
         if: env.NAIVE == 'true'
         run: |
@@ -148,6 +156,8 @@ jobs:
           qemu-aarch64 dist/sing-box version
 
       - name: Package
+        env:
+          APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
         run: |
           set -xeuo pipefail
           DIR="sing-box-$VERSION-linux-arm64"
@@ -160,6 +170,21 @@ jobs:
             "apk add --no-cache apk-tools-static && cp /sbin/apk.static /mnt/apk && chmod +x /mnt/apk"
           .github/build_openwrt_apk.sh "$OPENWRT_ARCH" "$VERSION" dist/sing-box \
             "out/sing-box_${VERSION}_openwrt_${OPENWRT_ARCH}.apk"
+          # Sign with your own EC key if the APK_SIGN_KEY secret is set
+          set +x   # never trace lines that expand the private key
+          if [[ -n "${APK_SIGN_KEY:-}" ]]; then
+            KEY="$RUNNER_TEMP/apk-sign.pem"
+            (umask 077; printf '%s\n' "$APK_SIGN_KEY" > "$KEY")
+            apk --allow-untrusted --sign-key "$KEY" adbsign out/*.apk
+            openssl ec -in "$KEY" -pubout -out out/sing-box-apk.pem
+            rm -f "$KEY"
+            mkdir -p "$RUNNER_TEMP/verify/etc/apk/keys"
+            cp out/sing-box-apk.pem "$RUNNER_TEMP/verify/etc/apk/keys/"
+            apk --root "$RUNNER_TEMP/verify" verify out/*.apk
+          else
+            echo "::warning::APK_SIGN_KEY is not set, the APK is unsigned"
+          fi
+
           (cd out && sha256sum * > SHA256SUMS)
           printf 'Upstream: SagerNet/sing-box %s\n\nBuild tags: `%s`\n' "$TAG" "$BUILD_TAGS" > notes.md
 
@@ -200,10 +225,10 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # Manual rebuild of an existing version: overwrite assets and notes
             gh release upload "$TAG" out/* --clobber
             gh release edit "$TAG" --notes-file notes.md --draft=false
           else
             gh release create "$TAG" out/* --target "$GITHUB_SHA" \
               --title "sing-box $TAG" --notes-file notes.md
           fi
-
